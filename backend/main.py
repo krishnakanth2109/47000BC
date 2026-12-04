@@ -12,18 +12,48 @@ import io
 import csv
 import hmac
 import json
+import sys
 import time
 import base64
 import hashlib
+import secrets
 import asyncio
 import threading
 import calendar
+import subprocess
+import importlib.util
 
 from datetime import datetime, timedelta, date, time as dt_time
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional
+
+
+def _reexec_in_venv_if_needed() -> None:
+    """When run directly without an active venv and missing deps, re-run with repo .venv."""
+    if __name__ != "__main__" or sys.prefix != sys.base_prefix:
+        return
+    required = ("cv2", "fastapi", "uvicorn", "psycopg", "firebase_admin", "redis", "numpy")
+    if all(importlib.util.find_spec(pkg) is not None for pkg in required):
+        return
+    repo_root = Path(__file__).resolve().parents[1]
+    venv_python = repo_root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if not venv_python.is_file():
+        return
+    proc = subprocess.Popen([str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
+    try:
+        raise SystemExit(proc.wait())
+    except KeyboardInterrupt:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait()
+        raise SystemExit(130)
+
+
+_reexec_in_venv_if_needed()
 
 from dotenv import load_dotenv
 
@@ -297,9 +327,63 @@ def run_migrations():
             CREATE TABLE IF NOT EXISTS cctv_admin (
                 uid TEXT PRIMARY KEY,
                 email TEXT DEFAULT '',
+                full_name TEXT NOT NULL DEFAULT '',
+                company_name TEXT NOT NULL DEFAULT '',
+                phone_number TEXT NOT NULL DEFAULT '',
+                employee_count INTEGER,
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                role TEXT NOT NULL DEFAULT 'admin',
                 created_at TIMESTAMPTZ DEFAULT NOW()
             )
         """)
+
+        for sql in (
+            "ALTER TABLE cctv_admin ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE cctv_admin ADD COLUMN IF NOT EXISTS company_name TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE cctv_admin ADD COLUMN IF NOT EXISTS phone_number TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE cctv_admin ADD COLUMN IF NOT EXISTS employee_count INTEGER",
+            "ALTER TABLE cctv_admin ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE",
+            "ALTER TABLE cctv_admin ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'admin'",
+            "ALTER TABLE cctv_admin ADD COLUMN IF NOT EXISTS password_hash TEXT",
+        ):
+            conn.execute(sql)
+
+        master_email = os.getenv("MASTER_ADMIN_EMAIL", "").strip().lower()
+        master_password = os.getenv("MASTER_ADMIN_PASSWORD", "")
+        if master_email and master_password:
+            existing_master = conn.execute(
+                "SELECT uid, password_hash FROM cctv_admin WHERE role = 'master' ORDER BY created_at LIMIT 1"
+            ).fetchone()
+            if not existing_master:
+                conn.execute(
+                    """
+                    INSERT INTO cctv_admin
+                        (uid, email, full_name, password_hash, active, role)
+                    VALUES (%s, %s, 'Master Admin', %s, TRUE, 'master')
+                    ON CONFLICT (uid) DO NOTHING
+                    """,
+                    (
+                        f"master:{master_email}",
+                        master_email,
+                        _hash_master_password(master_password),
+                    ),
+                )
+            elif not existing_master["password_hash"]:
+                conn.execute(
+                    "UPDATE cctv_admin SET password_hash = %s WHERE uid = %s AND password_hash IS NULL",
+                    (_hash_master_password(master_password), existing_master["uid"]),
+                )
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS cctv_system_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value BOOLEAN NOT NULL DEFAULT TRUE,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        conn.execute(
+            "INSERT INTO cctv_system_settings (setting_key, setting_value) VALUES ('admin_logins_enabled', TRUE) ON CONFLICT (setting_key) DO NOTHING"
+        )
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS cctv_salary_structure (
@@ -478,7 +562,47 @@ def _verify_local_session(cookie: str) -> Optional[dict]:
     return claims
 
 
+def _hash_master_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 310_000)
+    return f"pbkdf2_sha256$310000${salt.hex()}${digest.hex()}"
+
+
+def _verify_master_password(password: str, stored_hash: str) -> bool:
+    try:
+        algorithm, rounds, salt_hex, digest_hex = stored_hash.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        candidate = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            int(rounds),
+        )
+        return hmac.compare_digest(candidate.hex(), digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def _admin_logins_enabled() -> bool:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT setting_value FROM cctv_system_settings WHERE setting_key = 'admin_logins_enabled'"
+        ).fetchone()
+    return True if not row else bool(row["setting_value"])
+
+
 def _check_admin_uid(uid: str, email: str = ""):
+    with get_db() as conn:
+        account = conn.execute(
+            "SELECT active, role FROM cctv_admin WHERE uid = %s",
+            (uid,),
+        ).fetchone()
+    if account and not account["active"]:
+        raise HTTPException(403, "This administrator login has been disabled")
+    if account and account["role"] == "master":
+        return
+
     admin_uids = [
         item.strip()
         for item in os.getenv("ADMIN_UIDS", "").split(",")
@@ -488,6 +612,13 @@ def _check_admin_uid(uid: str, email: str = ""):
     if admin_uids:
         if uid not in admin_uids:
             raise HTTPException(403, "Administrator access required")
+        if not _admin_logins_enabled():
+            raise HTTPException(403, "Administrator logins are currently disabled")
+        return
+
+    if account:
+        if account["role"] != "master" and not _admin_logins_enabled():
+            raise HTTPException(403, "Administrator logins are currently disabled")
         return
 
     with get_db() as conn:
@@ -495,17 +626,21 @@ def _check_admin_uid(uid: str, email: str = ""):
 
         if not rows:
             conn.execute(
-                """
-                INSERT INTO cctv_admin (uid, email)
-                VALUES (%s, %s)
-                ON CONFLICT (uid) DO NOTHING
-                """,
+                "INSERT INTO cctv_admin (uid, email) VALUES (%s, %s) ON CONFLICT (uid) DO NOTHING",
                 (uid, email),
             )
             return
 
-        if not any(row["uid"] == uid for row in rows):
-            raise HTTPException(403, "Administrator access required")
+        raise HTTPException(403, "Administrator access required")
+
+
+def is_master_user(user: dict) -> bool:
+    with get_db() as conn:
+        account = conn.execute(
+            "SELECT role, active FROM cctv_admin WHERE uid = %s",
+            (user["uid"],),
+        ).fetchone()
+    return bool(account and account["role"] == "master" and account["active"])
 
 
 def verify_session_cookie(cookie: Optional[str]) -> dict:
@@ -534,6 +669,12 @@ def verify_session_cookie(cookie: Optional[str]) -> dict:
 def admin_user(request: Request) -> dict:
     """FastAPI dependency — verifies the Firebase session cookie."""
     return verify_session_cookie(request.cookies.get("session"))
+
+
+def master_user(user: dict = Depends(admin_user)) -> dict:
+    if not is_master_user(user):
+        raise HTTPException(403, "Master administrator access required")
+    return user
 
 
 # ===========================================================================
@@ -943,6 +1084,39 @@ class EmailAuthPayload(BaseModel):
     password: str
 
 
+class AdminCreatePayload(BaseModel):
+    full_name: str
+    company_name: str
+    email: str
+    phone_number: str
+    employee_count: Optional[int] = None
+    password: str
+
+
+class AdminStatusPayload(BaseModel):
+    active: bool
+
+
+class AdminLoginSettingPayload(BaseModel):
+    enabled: bool
+
+
+class MasterProfilePayload(BaseModel):
+    full_name: str
+    company_name: str = ""
+    phone_number: str = ""
+    email: str
+    new_password: Optional[str] = None
+
+
+class AdminProfilePayload(BaseModel):
+    full_name: str
+    company_name: str = ""
+    phone_number: str = ""
+    current_password: Optional[str] = None
+    new_password: Optional[str] = None
+
+
 _FIREBASE_ERROR_MESSAGES = {
     "EMAIL_NOT_FOUND": "Invalid email or password",
     "INVALID_PASSWORD": "Invalid email or password",
@@ -982,6 +1156,27 @@ def _firebase_identity_auth(operation: str, email: str, password: str) -> str:
     if not id_token:
         raise HTTPException(502, "Firebase Auth did not return an ID token")
     return id_token
+
+
+def _update_firebase_password(email: str, current_password: str, new_password: str):
+    api_key = _firebase_env("API_KEY")
+    if not api_key:
+        raise HTTPException(503, "FIREBASE_API_KEY is not configured on backend")
+
+    id_token = _firebase_identity_auth("signInWithPassword", email, current_password)
+    try:
+        resp = requests.post(
+            f"https://identitytoolkit.googleapis.com/v1/accounts:update?key={api_key}",
+            json={"idToken": id_token, "password": new_password, "returnSecureToken": True},
+            timeout=15,
+        )
+    except requests.RequestException:
+        raise HTTPException(502, "Unable to reach Firebase Auth")
+
+    data = resp.json()
+    if resp.status_code != 200:
+        code = (data.get("error", {}).get("message") or "").split(":")[0].strip()
+        raise HTTPException(400, _FIREBASE_ERROR_MESSAGES.get(code, "Unable to change password"))
 
 
 def _issue_session_from_token(token: str, request: Request, response: Response) -> dict:
@@ -1048,16 +1243,55 @@ def get_firebase_config():
 
 @app.post("/api/auth/login")
 def auth_login(body: EmailAuthPayload, request: Request, response: Response):
-    """Sign in with email & password using backend FIREBASE_API_KEY."""
+    """Sign in a regular administrator with Firebase credentials."""
+    if not _admin_logins_enabled():
+        raise HTTPException(403, "Administrator logins are currently disabled")
     id_token = _firebase_identity_auth("signInWithPassword", body.email, body.password)
     return _issue_session_from_token(id_token, request, response)
 
 
+@app.post("/api/master/login")
+def master_login(body: EmailAuthPayload, request: Request, response: Response):
+    """Authenticate the master account against its password hash in PostgreSQL."""
+    email = body.email.strip().lower()
+    with get_db() as conn:
+        account = conn.execute(
+            """
+            SELECT uid, email, password_hash, active
+            FROM cctv_admin
+            WHERE LOWER(email) = %s AND role = 'master'
+            LIMIT 1
+            """,
+            (email,),
+        ).fetchone()
+
+    if (
+        not account
+        or not account["active"]
+        or not account["password_hash"]
+        or not _verify_master_password(body.password, account["password_hash"])
+    ):
+        raise HTTPException(401, "Invalid email or password")
+
+    _check_admin_uid(account["uid"], account["email"])
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO activity_log (uid, action, description) VALUES (%s, %s, %s)",
+            (account["uid"], "LOGIN", "Master administrator signed in"),
+        )
+    response.set_cookie(
+        "session",
+        _sign_local_session(account["uid"], account["email"]),
+        max_age=SESSION_MAX_AGE,
+        **_cookie_attrs(request),
+    )
+    return {"ok": True, "uid": account["uid"], "email": account["email"]}
+
+
 @app.post("/api/auth/register")
 def auth_register(body: EmailAuthPayload, request: Request, response: Response):
-    """Register with email & password using backend FIREBASE_API_KEY."""
-    id_token = _firebase_identity_auth("signUp", body.email, body.password)
-    return _issue_session_from_token(id_token, request, response)
+    """Public self-registration is disabled; admins are invited by the master."""
+    raise HTTPException(403, "Admin accounts must be created by the master administrator")
 
 
 @app.post("/api/session")
@@ -1080,8 +1314,257 @@ def logout(request: Request, response: Response, user: dict = Depends(admin_user
 
 @app.get("/api/me")
 def me(user: dict = Depends(admin_user)):
-    """Return the current authenticated user's uid and email."""
-    return {"uid": user["uid"], "email": user.get("email", "")}
+    """Return the current authenticated user's profile and role."""
+    with get_db() as conn:
+        profile = conn.execute(
+            "SELECT email, full_name, company_name, phone_number, employee_count, role, active FROM cctv_admin WHERE uid = %s",
+            (user["uid"],),
+        ).fetchone()
+    return {
+        "uid": user["uid"],
+        "email": profile["email"] if profile else user.get("email", ""),
+        "is_master": is_master_user(user),
+        **(profile or {}),
+    }
+
+
+@app.get("/api/admins")
+def list_admins(_: dict = Depends(master_user)):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT uid, email, full_name, company_name, phone_number,
+                   employee_count, active, created_at
+            FROM cctv_admin WHERE role <> 'master' ORDER BY created_at DESC
+            """
+        ).fetchall()
+    return {"total": len(rows), "admins": rows}
+
+
+@app.get("/api/master/profile")
+def get_master_profile(user: dict = Depends(master_user)):
+    with get_db() as conn:
+        profile = conn.execute(
+            """
+            SELECT full_name, company_name, phone_number, email
+            FROM cctv_admin WHERE uid = %s AND role = 'master'
+            """,
+            (user["uid"],),
+        ).fetchone()
+    if not profile:
+        raise HTTPException(404, "Master profile not found")
+    return profile
+
+
+@app.put("/api/master/profile")
+def update_master_profile(body: MasterProfilePayload, user: dict = Depends(master_user)):
+    email = body.email.strip().lower()
+    full_name = body.full_name.strip()
+    if not full_name or not email:
+        raise HTTPException(422, "Full name and email are required")
+    if body.new_password and len(body.new_password) < 6:
+        raise HTTPException(422, "Password must be at least 6 characters")
+
+    with get_db() as conn:
+        duplicate = conn.execute(
+            "SELECT uid FROM cctv_admin WHERE LOWER(email) = %s AND uid <> %s LIMIT 1",
+            (email, user["uid"]),
+        ).fetchone()
+        if duplicate:
+            raise HTTPException(409, "That email is already used by another account")
+
+        if body.new_password:
+            conn.execute(
+                """
+                UPDATE cctv_admin
+                SET full_name = %s, company_name = %s, phone_number = %s,
+                    email = %s, password_hash = %s
+                WHERE uid = %s AND role = 'master'
+                """,
+                (
+                    full_name,
+                    body.company_name.strip(),
+                    body.phone_number.strip(),
+                    email,
+                    _hash_master_password(body.new_password),
+                    user["uid"],
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE cctv_admin
+                SET full_name = %s, company_name = %s, phone_number = %s, email = %s
+                WHERE uid = %s AND role = 'master'
+                """,
+                (full_name, body.company_name.strip(), body.phone_number.strip(), email, user["uid"]),
+            )
+        conn.execute(
+            "INSERT INTO activity_log (uid, action, description) VALUES (%s, %s, %s)",
+            (user["uid"], "UPDATE_PROFILE", "Updated master profile"),
+        )
+    return {"ok": True, "email": email}
+
+
+@app.get("/api/master/login-settings")
+def get_master_login_settings(_: dict = Depends(master_user)):
+    return {"admin_logins_enabled": _admin_logins_enabled()}
+
+
+@app.put("/api/master/login-settings")
+def update_master_login_settings(
+    body: AdminLoginSettingPayload,
+    user: dict = Depends(master_user),
+):
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO cctv_system_settings (setting_key, setting_value, updated_at)
+            VALUES ('admin_logins_enabled', %s, NOW())
+            ON CONFLICT (setting_key) DO UPDATE
+            SET setting_value = EXCLUDED.setting_value, updated_at = NOW()
+            """,
+            (body.enabled,),
+        )
+        conn.execute(
+            "INSERT INTO activity_log (uid, action, description) VALUES (%s, %s, %s)",
+            (user["uid"], "ADMIN_LOGINS_ENABLED" if body.enabled else "ADMIN_LOGINS_DISABLED", "Updated global admin login access"),
+        )
+    return {"admin_logins_enabled": body.enabled}
+
+
+@app.get("/api/profile")
+def get_admin_profile(user: dict = Depends(admin_user)):
+    if is_master_user(user):
+        raise HTTPException(404, "Use the master profile page")
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO cctv_admin (uid, email)
+            VALUES (%s, %s) ON CONFLICT (uid) DO NOTHING
+            """,
+            (user["uid"], user.get("email", "")),
+        )
+        profile = conn.execute(
+            "SELECT full_name, company_name, phone_number, email FROM cctv_admin WHERE uid = %s AND role = 'admin'",
+            (user["uid"],),
+        ).fetchone()
+    if not profile:
+        raise HTTPException(404, "Admin profile not found")
+    return profile
+
+
+@app.put("/api/profile")
+def update_admin_profile(body: AdminProfilePayload, user: dict = Depends(admin_user)):
+    if is_master_user(user):
+        raise HTTPException(403, "Use the master profile page")
+    full_name = body.full_name.strip()
+    if not full_name:
+        raise HTTPException(422, "Full name is required")
+    if body.new_password:
+        if len(body.new_password) < 6:
+            raise HTTPException(422, "Password must be at least 6 characters")
+        if not body.current_password:
+            raise HTTPException(422, "Enter your current password to change it")
+        with get_db() as conn:
+            account = conn.execute(
+                "SELECT email FROM cctv_admin WHERE uid = %s AND role = 'admin'",
+                (user["uid"],),
+            ).fetchone()
+        if not account:
+            raise HTTPException(404, "Admin profile not found")
+        _update_firebase_password(account["email"], body.current_password, body.new_password)
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE cctv_admin SET full_name = %s, company_name = %s, phone_number = %s
+            WHERE uid = %s AND role = 'admin'
+            """,
+            (full_name, body.company_name.strip(), body.phone_number.strip(), user["uid"]),
+        )
+        conn.execute(
+            "INSERT INTO activity_log (uid, action, description) VALUES (%s, %s, %s)",
+            (user["uid"], "UPDATE_PROFILE", "Updated profile settings"),
+        )
+    return {"ok": True}
+
+
+@app.get("/api/activity/recent")
+def get_recent_activity(
+    limit: int = Query(30, ge=1, le=100),
+    _: dict = Depends(admin_user),
+):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT a.id, a.action, a.description, a.created_at,
+                   COALESCE(NULLIF(ad.full_name, ''), NULLIF(ad.email, ''), a.uid) AS actor
+            FROM activity_log a
+            LEFT JOIN cctv_admin ad ON ad.uid = a.uid
+            ORDER BY a.created_at DESC, a.id DESC
+            LIMIT %s
+            """,
+            (limit,),
+        ).fetchall()
+    return rows
+
+
+@app.post("/api/admins", status_code=201)
+def create_admin(body: AdminCreatePayload, user: dict = Depends(master_user)):
+    full_name = body.full_name.strip()
+    company_name = body.company_name.strip()
+    email = body.email.strip().lower()
+    phone_number = body.phone_number.strip()
+    if not all((full_name, company_name, email, phone_number)):
+        raise HTTPException(422, "Name, company, email, and phone number are required")
+    if body.employee_count is not None and body.employee_count < 0:
+        raise HTTPException(422, "Employee count cannot be negative")
+    if len(body.password) < 6:
+        raise HTTPException(422, "Password must be at least 6 characters")
+
+    token = _firebase_identity_auth("signUp", email, body.password)
+    try:
+        claims, _ = _verify_firebase_id_token(token)
+    except Exception as exc:
+        print(f"[ADMIN] Firebase token verification failed: {type(exc).__name__}: {exc}")
+        raise HTTPException(502, "Could not verify the new admin account")
+
+    try:
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO cctv_admin
+                    (uid, email, full_name, company_name, phone_number, employee_count, active, role)
+                VALUES (%s, %s, %s, %s, %s, %s, TRUE, 'admin')
+                """,
+                (claims["uid"], email, full_name, company_name, phone_number, body.employee_count),
+            )
+            conn.execute(
+                "INSERT INTO activity_log (uid, action, description) VALUES (%s, %s, %s)",
+                (user["uid"], "CREATE_ADMIN", f"Created admin account for {email}"),
+            )
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(409, "An admin account with this email already exists")
+
+    return {"uid": claims["uid"], "email": email, "full_name": full_name, "active": True}
+
+
+@app.put("/api/admins/{uid}/status")
+def update_admin_status(uid: str, body: AdminStatusPayload, user: dict = Depends(master_user)):
+    with get_db() as conn:
+        row = conn.execute(
+            "UPDATE cctv_admin SET active = %s WHERE uid = %s AND role <> 'master' RETURNING uid",
+            (body.active, uid),
+        ).fetchone()
+        if row:
+            conn.execute(
+                "INSERT INTO activity_log (uid, action, description) VALUES (%s, %s, %s)",
+                (user["uid"], "ADMIN_LOGIN_ENABLED" if body.active else "ADMIN_LOGIN_DISABLED", f"Changed login access for admin {uid}"),
+            )
+    if not row:
+        raise HTTPException(404, "Admin account not found")
+    return {"uid": uid, "active": body.active}
 
 
 # ===========================================================================
@@ -1266,7 +1749,16 @@ def enroll_employee(
                 email, joining_date, photo_url, samples
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT DO NOTHING
+            ON CONFLICT (id) DO UPDATE SET
+                name = EXCLUDED.name,
+                department = EXCLUDED.department,
+                designation = EXCLUDED.designation,
+                phone = EXCLUDED.phone,
+                email = EXCLUDED.email,
+                joining_date = EXCLUDED.joining_date,
+                photo_url = EXCLUDED.photo_url,
+                samples = EXCLUDED.samples
+            WHERE cardinality(cctv_employee.samples) = 0
             RETURNING id
             """,
             (
@@ -1311,6 +1803,136 @@ def enroll_employee(
     }
 
 
+@app.post("/api/employees/import")
+def import_employees_excel(
+    file: UploadFile = File(...),
+    user: dict = Depends(admin_user),
+):
+    from openpyxl import load_workbook
+
+    if not (file.filename or "").lower().endswith(".xlsx"):
+        raise HTTPException(400, "Upload an .xlsx Excel workbook")
+    raw = file.file.read(10 * 1024 * 1024 + 1)
+    if not raw or len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(413, "Excel workbook must be under 10 MB")
+
+    try:
+        workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        sheet = workbook.active
+        headers = [
+            re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
+            for value in next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
+        ]
+    except Exception:
+        raise HTTPException(400, "Could not read the Excel workbook")
+
+    aliases = {
+        "employee_id": "id",
+        "employeeid": "id",
+        "staff_id": "id",
+        "full_name": "name",
+        "employee_name": "name",
+        "phone_number": "phone",
+        "mobile": "phone",
+        "joiningdate": "joining_date",
+        "date_of_joining": "joining_date",
+    }
+    headers = [aliases.get(header, header) for header in headers]
+    column = {name: index for index, name in enumerate(headers) if name}
+    required = {"id", "name"}
+    if not required.issubset(column):
+        raise HTTPException(422, "Excel must include ID and Name columns")
+
+    def cell_text(values, name):
+        index = column.get(name)
+        if index is None or index >= len(values) or values[index] is None:
+            return ""
+        value = values[index]
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        return str(value).strip()
+
+    parsed_rows = []
+    row_errors = []
+    for row_number, values in enumerate(sheet.iter_rows(min_row=2, values_only=True), start=2):
+        if not values or not any(value not in (None, "") for value in values):
+            continue
+        employee_id = cell_text(values, "id")
+        name = cell_text(values, "name")
+        if not employee_id or not name:
+            row_errors.append(f"Row {row_number}: ID and Name are required")
+            continue
+        if len(employee_id) > 80 or len(name) > 160:
+            row_errors.append(f"Row {row_number}: ID or Name is too long")
+            continue
+
+        joining_date = None
+        raw_joining_date = cell_text(values, "joining_date")
+        if raw_joining_date:
+            original = values[column["joining_date"]]
+            try:
+                if isinstance(original, (datetime, date)):
+                    joining_date = original.date() if isinstance(original, datetime) else original
+                else:
+                    for date_format in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y"):
+                        try:
+                            joining_date = datetime.strptime(raw_joining_date, date_format).date()
+                            break
+                        except ValueError:
+                            pass
+                    if joining_date is None:
+                        raise ValueError
+            except ValueError:
+                row_errors.append(f"Row {row_number}: invalid Joining Date")
+                continue
+
+        parsed_rows.append((
+            employee_id,
+            name,
+            cell_text(values, "department"),
+            cell_text(values, "designation"),
+            cell_text(values, "phone"),
+            cell_text(values, "email"),
+            joining_date,
+        ))
+        if len(parsed_rows) > 5000:
+            raise HTTPException(422, "A workbook may contain at most 5,000 employees")
+
+    imported = 0
+    duplicates = 0
+    with get_db() as conn:
+        for employee in parsed_rows:
+            result = conn.execute(
+                """
+                INSERT INTO cctv_employee
+                    (id, name, department, designation, phone, email, joining_date)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO NOTHING
+                RETURNING id
+                """,
+                employee,
+            ).fetchone()
+            if result:
+                imported += 1
+            else:
+                duplicates += 1
+        if imported:
+            conn.execute(
+                "INSERT INTO activity_log (uid, action, description) VALUES (%s, %s, %s)",
+                (user["uid"], "IMPORT_EMPLOYEES", f"Imported {imported} employees from Excel"),
+            )
+
+    workbook.close()
+    return {
+        "ok": True,
+        "imported": imported,
+        "duplicates": duplicates,
+        "skipped": duplicates + len(row_errors),
+        "errors": row_errors[:50],
+        "face_photos_required": imported > 0,
+    }
+
+
 @app.put("/api/employees/{employee_id}/status")
 def update_employee_status(
     employee_id: str = PathParam(...),
@@ -1333,6 +1955,11 @@ def update_employee_status(
             """,
             (status, employee_id),
         ).fetchone()
+        if result:
+            conn.execute(
+                "INSERT INTO activity_log (uid, action, description) VALUES (%s, %s, %s)",
+                (user["uid"], "EMPLOYEE_STATUS", f"Set employee {employee_id} to {status}"),
+            )
 
     if not result:
         raise HTTPException(404, "Employee not found")
@@ -1354,6 +1981,11 @@ def delete_employee(
             """,
             (employee_id,),
         ).fetchone()
+        if result:
+            conn.execute(
+                "INSERT INTO activity_log (uid, action, description) VALUES (%s, %s, %s)",
+                (user["uid"], "DELETE_EMPLOYEE", f"Deleted employee {employee_id}"),
+            )
 
     if not result:
         raise HTTPException(404, "Employee not found")
@@ -2159,6 +2791,64 @@ def export_csv(
                 f'attachment; filename="{filename}"'
             )
         },
+    )
+
+
+@app.get("/api/reports/export.xlsx")
+def export_attendance_excel(
+    start_date: str = Query(str(date.today())),
+    end_date: str = Query(str(date.today())),
+    _: dict = Depends(admin_user),
+):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT p.name, e.employee_id, e.day, e.direction,
+                   e.occurred_at AT TIME ZONE %s AS local_time
+            FROM cctv_event e
+            JOIN cctv_employee p ON p.id = e.employee_id
+            WHERE e.day BETWEEN %s AND %s
+            ORDER BY e.day DESC, p.name
+            """,
+            (TZ, start_date, end_date),
+        ).fetchall()
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Attendance"
+    headers = ["Name", "Employee ID", "Date", "Direction", "Time"]
+    sheet.append(headers)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="2563EB")
+
+    for row in rows:
+        sheet.append([
+            row["name"],
+            row["employee_id"],
+            row["day"],
+            row["direction"],
+            row["local_time"],
+        ])
+    for cell in sheet["C"][1:]:
+        cell.number_format = "yyyy-mm-dd"
+    for cell in sheet["E"][1:]:
+        cell.number_format = "hh:mm:ss"
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+    for column, width in (("A", 28), ("B", 18), ("C", 14), ("D", 14), ("E", 14)):
+        sheet.column_dimensions[column].width = width
+
+    output = io.BytesIO()
+    workbook.save(output)
+    filename = f"attendance_{start_date}_{end_date}.xlsx"
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 # ===========================================================================
@@ -3227,3 +3917,13 @@ if frontend_dist.is_dir():
         if full_path and target.is_file() and frontend_dist.resolve() in target.parents:
             return FileResponse(target)
         return FileResponse(frontend_dist / "index.html")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host=os.getenv("HOST", "0.0.0.0"),
+        port=int(os.getenv("PORT", "8080")),
+    )

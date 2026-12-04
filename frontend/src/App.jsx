@@ -5,6 +5,11 @@ import DashboardPage from "./pages/DashboardPage.jsx";
 import EmployeesPage from "./pages/EmployeesPage.jsx";
 import AttendancePage from "./pages/AttendancePage.jsx";
 import PayrollPage from "./pages/PayrollPage.jsx";
+import AdminsPage from "./pages/AdminsPage.jsx";
+import MasterProfilePage from "./pages/MasterProfilePage.jsx";
+import LoginAccessPage from "./pages/LoginAccessPage.jsx";
+import AdminProfilePage from "./pages/AdminProfilePage.jsx";
+import RecentActivityPage from "./pages/RecentActivityPage.jsx";
 import Layout from "./components/Layout.jsx";
 
 function RequireAuth({ children }) {
@@ -47,6 +52,14 @@ export default function App() {
             }
           />
           <Route
+            path="/master"
+            element={
+              <RedirectIfLoggedIn>
+                <LoginPage isMaster />
+              </RedirectIfLoggedIn>
+            }
+          />
+          <Route
             path="/"
             element={
               <RequireAuth>
@@ -59,6 +72,11 @@ export default function App() {
             <Route path="employees" element={<EmployeesPage />} />
             <Route path="attendance" element={<AttendancePage />} />
             <Route path="payroll" element={<PayrollPage />} />
+            <Route path="admins" element={<AdminsPage />} />
+            <Route path="my-profile" element={<MasterProfilePage />} />
+            <Route path="login-access" element={<LoginAccessPage />} />
+            <Route path="profile" element={<AdminProfilePage />} />
+            <Route path="activity" element={<RecentActivityPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>

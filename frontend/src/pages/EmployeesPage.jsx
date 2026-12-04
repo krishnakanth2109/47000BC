@@ -7,6 +7,8 @@ export default function EmployeesPage() {
   const [error, setError] = useState("");
   const [showForm, setShowForm] = useState(false);
   const [formBusy, setFormBusy] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importNotice, setImportNotice] = useState("");
   const [search, setSearch] = useState("");
   const videoRef = useRef(null);
   const streamRef = useRef(null);
@@ -106,6 +108,30 @@ export default function EmployeesPage() {
     }
   }
 
+  async function handleImportExcel(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    setImportBusy(true);
+    setError("");
+    setImportNotice("");
+    try {
+      const data = new FormData();
+      data.append("file", file);
+      const result = await apiFetch("employees/import", { method: "POST", body: data });
+      setImportNotice(
+        `Imported ${result.imported} employee(s); ${result.duplicates} duplicate(s) and ${result.errors.length} invalid row(s) skipped.${result.face_photos_required ? " Use Register Employee with the same ID to capture face photos for recognition." : ""}`
+      );
+      if (result.errors.length) setError(result.errors.join("; "));
+      await loadEmployees();
+    } catch (err) {
+      setError(err.message || "Unable to import Excel workbook");
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
   async function toggleStatus(id, currentStatus) {
     try {
       const fd = new FormData();
@@ -127,13 +153,23 @@ export default function EmployeesPage() {
     <div className="mx-auto max-w-6xl space-y-6 p-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Employees</h1>
-        <button
-          onClick={toggleRegistrationForm}
-          className="cursor-pointer rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700"
-        >
-          {showForm ? "Cancel" : "+ Register Employee"}
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <label className={`cursor-pointer rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 ${importBusy ? "pointer-events-none opacity-60" : ""}`}>
+            {importBusy ? "Importing Excel…" : "Import Excel (.xlsx)"}
+            <input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={handleImportExcel} disabled={importBusy} className="hidden" />
+          </label>
+          <button
+            onClick={toggleRegistrationForm}
+            className="cursor-pointer rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700"
+          >
+            {showForm ? "Cancel" : "+ Register Employee"}
+          </button>
+        </div>
       </div>
+
+      <p className="-mt-3 text-xs text-slate-500">Excel columns: ID and Name are required. Department, Designation, Phone, Email, and Joining Date are optional.</p>
+
+      {importNotice && <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{importNotice}</div>}
 
       {error && (
         <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">

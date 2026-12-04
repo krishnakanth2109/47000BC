@@ -4,47 +4,32 @@ import { useAuth } from "../contexts/AuthContext.jsx";
 const ILLUSTRATION_URL =
   "https://static.vecteezy.com/system/resources/previews/003/689/228/non_2x/online-registration-or-sign-up-login-for-account-on-smartphone-app-user-interface-with-secure-password-mobile-application-for-ui-web-banner-access-cartoon-people-illustration-vector.jpg";
 
-export default function LoginPage() {
-  const { login, register } = useAuth();
-  const [mode, setMode] = useState("login"); // "login" | "register"
+export default function LoginPage({ isMaster = false }) {
+  const { login, masterLogin } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const isRegister = mode === "register";
 
   async function handleSubmit(e) {
     e.preventDefault();
     setError("");
 
-    if (isRegister && password !== confirmPassword) {
-      setError("Passwords do not match");
-      return;
-    }
-
     setBusy(true);
     try {
-      if (isRegister) {
-        await register(email, password);
+      if (isMaster) {
+        await masterLogin(email, password);
       } else {
         await login(email, password);
       }
     } catch (err) {
-      setError(err.message || (isRegister ? "Registration failed" : "Sign in failed"));
+      setError(err.message || "Sign in failed");
     } finally {
       setBusy(false);
     }
-  }
-
-  function switchMode(nextMode) {
-    if (busy || nextMode === mode) return;
-    setMode(nextMode);
-    setError("");
-    setConfirmPassword("");
   }
 
   return (
@@ -121,41 +106,13 @@ export default function LoginPage() {
 
         {/* Right Authentication Form Panel */}
         <div className="flex flex-col justify-center bg-white p-7 sm:p-10 lg:p-12">
-          {/* Segmented Mode Switcher */}
-          <div className="mb-7 inline-grid grid-cols-2 rounded-xl bg-slate-100 p-1">
-            <button
-              type="button"
-              onClick={() => switchMode("login")}
-              disabled={busy}
-              className={`cursor-pointer rounded-lg py-2 text-xs font-semibold transition ${
-                !isRegister
-                  ? "bg-white text-slate-900 shadow-xs"
-                  : "text-slate-500 hover:text-slate-800"
-              }`}
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => switchMode("register")}
-              disabled={busy}
-              className={`cursor-pointer rounded-lg py-2 text-xs font-semibold transition ${
-                isRegister
-                  ? "bg-white text-slate-900 shadow-xs"
-                  : "text-slate-500 hover:text-slate-800"
-              }`}
-            >
-              Create Account
-            </button>
-          </div>
-
           <div className="mb-6">
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-              {isRegister ? "Create admin account" : "Welcome back"}
+              {isMaster ? "Master administrator sign in" : "Welcome back"}
             </h1>
             <p className="mt-1.5 text-sm text-slate-500">
-              {isRegister
-                ? "Register your administrator email and password to manage attendance."
+              {isMaster
+                ? "Sign in to manage admin accounts and the attendance dashboard."
                 : "Sign in with your administrator credentials to open the dashboard."}
             </p>
           </div>
@@ -221,7 +178,7 @@ export default function LoginPage() {
                 <input
                   id="password"
                   type={showPassword ? "text" : "password"}
-                  autoComplete={isRegister ? "new-password" : "current-password"}
+                  autoComplete="current-password"
                   required
                   minLength={6}
                   value={password}
@@ -240,41 +197,6 @@ export default function LoginPage() {
               </div>
             </div>
 
-            {/* Confirm Password */}
-            {isRegister && (
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="confirmPassword"
-                  className="block text-xs font-semibold tracking-wide text-slate-700 uppercase"
-                >
-                  Confirm Password
-                </label>
-                <div className="relative">
-                  <span className="pointer-events-none absolute inset-y-0 left-3.5 flex items-center text-slate-400">
-                    <svg viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4">
-                      <path
-                        fillRule="evenodd"
-                        d="M10 1a4.5 4.5 0 00-4.5 4.5V9H5a2 2 0 00-2 2v6a2 2 0 002 2h10a2 2 0 002-2v-6a2 2 0 00-2-2h-.5V5.5A4.5 4.5 0 0010 1zm3 8V5.5a3 3 0 10-6 0V9h6z"
-                        clipRule="evenodd"
-                      />
-                    </svg>
-                  </span>
-                  <input
-                    id="confirmPassword"
-                    type={showPassword ? "text" : "password"}
-                    autoComplete="new-password"
-                    required
-                    minLength={6}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="••••••••"
-                    disabled={busy}
-                    className="w-full rounded-xl border border-slate-300 bg-slate-50/50 py-2.5 pr-3.5 pl-10 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:bg-white focus:ring-4 focus:ring-blue-600/15 disabled:cursor-not-allowed disabled:opacity-60"
-                  />
-                </div>
-              </div>
-            )}
-
             <button
               type="submit"
               disabled={busy}
@@ -285,15 +207,21 @@ export default function LoginPage() {
               )}
               <span>
                 {busy
-                  ? isRegister
-                    ? "Creating account…"
-                    : "Signing in…"
-                  : isRegister
-                  ? "Register & Sign In"
-                  : "Sign In to Dashboard"}
+                  ? "Signing in…"
+                  : isMaster
+                    ? "Sign In as Master"
+                    : "Sign In to Dashboard"}
               </span>
             </button>
           </form>
+
+          <div className="mt-4 text-center text-xs text-slate-500">
+            {isMaster ? (
+              <a href="/login" className="font-semibold text-blue-600 hover:text-blue-700">Administrator sign in</a>
+            ) : (
+              <a href="/master" className="font-semibold text-blue-600 hover:text-blue-700">Master administrator sign in</a>
+            )}
+          </div>
 
           {/* Footer */}
           <div className="mt-6 flex items-center justify-center gap-2 border-t border-slate-100 pt-5 text-xs text-slate-400">
@@ -304,7 +232,7 @@ export default function LoginPage() {
                 clipRule="evenodd"
               />
             </svg>
-            <span>Protected by Firebase Auth &amp; HttpOnly Session Cookies</span>
+            <span>Protected by secure server side session cookies</span>
           </div>
         </div>
       </div>

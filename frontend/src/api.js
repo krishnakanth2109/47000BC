@@ -1,14 +1,16 @@
 /**
- * API helper — wraps fetch with cookie credentials, Render/backend URL support,
- * and JSON parsing. Uses relative /api locally (Vite proxy) or
- * VITE_API_URL / VITE_RENDER_URL / VITE_BACKEND_URL when configured.
+ * Development uses the local FastAPI service. Production uses the Render service.
  */
-export const BACKEND_ORIGIN = (
-  import.meta.env.VITE_API_URL ||
-  import.meta.env.VITE_RENDER_URL ||
-  import.meta.env.VITE_BACKEND_URL ||
-  ""
-)
+const CONFIGURED_BACKEND_ORIGIN = import.meta.env.DEV
+  ? (import.meta.env.VITE_DEV_API_URL || "http://localhost:8080")
+  : (
+      import.meta.env.VITE_API_URL ||
+      import.meta.env.VITE_RENDER_URL ||
+      import.meta.env.VITE_BACKEND_URL ||
+      "https://four7000bc.onrender.com"
+    );
+
+export const BACKEND_ORIGIN = CONFIGURED_BACKEND_ORIGIN
   .trim()
   .replace(/\/+$/, "");
 

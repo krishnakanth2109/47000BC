@@ -11,3 +11,4 @@ numpy>=1.26,<3
 tzdata
 pydantic>=2,<3
 requests>=2.31,<3
+openpyxl>=3.1,<4

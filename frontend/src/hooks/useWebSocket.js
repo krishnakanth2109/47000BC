@@ -3,7 +3,7 @@ import { wsUrl } from "../api.js";
 
 /**
  * useWebSocket — connects to the backend WebSocket at /api/live
- * (using VITE_API_URL / VITE_RENDER_URL when set) and calls onMessage()
+ * (using the local backend in development and Render in production) and calls onMessage()
  * whenever a text message arrives. Auto-reconnects on disconnect.
  */
 export function useWebSocket(onMessage, enabled = true) {

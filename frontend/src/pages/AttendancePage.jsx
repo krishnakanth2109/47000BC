@@ -226,12 +226,12 @@ export default function AttendancePage() {
     }
   }
 
-  function handleExportCsv() {
+  function handleExportExcel() {
     const params =
       activeTab === "daily"
         ? new URLSearchParams({ start_date: selectedDate, end_date: selectedDate })
         : new URLSearchParams({ start_date: startDate, end_date: endDate });
-    window.open(apiUrl(`reports/export?${params}`), "_blank");
+    window.open(apiUrl(`reports/export.xlsx?${params}`), "_blank");
   }
 
   const overview = dailyData?.overview;
@@ -302,10 +302,10 @@ export default function AttendancePage() {
 
           <button
             type="button"
-            onClick={handleExportCsv}
+            onClick={handleExportExcel}
             className="cursor-pointer rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700"
           >
-            ↓ Export CSV
+            ↓ Export Excel (.xlsx)
           </button>
         </div>
       </div>
